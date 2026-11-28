@@ -221,6 +221,7 @@ def test_preview_colors_readonly_gantt_and_restore(window, app):
     assert window.items[30].background(1).color().name() == ADDED
     assert not window.file_toolbar.isEnabled()
     assert all(not action.isEnabled() for action in window.task_toolbar.actions())
+    assert not window.settings_button.isEnabled()
     assert window.ai_button.isEnabled()
     assert not window.items[10].flags() & Qt.ItemFlag.ItemIsEditable
     window.edit_cell(10, 1, "Not allowed")
@@ -231,6 +232,7 @@ def test_preview_colors_readonly_gantt_and_restore(window, app):
     window.clear_ai_preview()
     assert window.plan == baseline and window.selected_uid() == 10
     assert window.task_toolbar.isEnabled() and window.file_toolbar.isEnabled()
+    assert window.settings_button.isEnabled()
     assert window.items[10].flags() & Qt.ItemFlag.ItemIsEditable
 
 
