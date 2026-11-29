@@ -638,7 +638,7 @@ def test_toolbar_actions_are_icon_only_with_accessible_names(app, tmp_path):
     assert [window.control_tabs.tabText(i) for i in range(window.control_tabs.count())] == ["File", "Project"]
     assert window.control_tabs.widget(0) is window.file_toolbar
     assert window.control_tabs.widget(1) is window.task_toolbar
-    assert window.control_tabs.currentIndex() == 1
+    assert window.control_tabs.currentIndex() == 0
     assert [action.text() for action in file_actions] == ["New", "Open", "Save", "Save As", "Import", "Export"]
     assert [action.text() for action in task_actions] == [
         "Resources", "Assign", "+ Task", "Edit", "Delete", "Undo", "Redo", "Link", "Unlink", "Indent", "Outdent"]
@@ -663,11 +663,12 @@ def test_toolbar_actions_are_icon_only_with_accessible_names(app, tmp_path):
     window.resize(1000, 700)
     window.show()
     app.processEvents()
+    assert window.file_toolbar.isVisible() and not window.task_toolbar.isVisible()
+    assert all(window.file_toolbar.widgetForAction(action).isVisible() for action in file_actions)
+    window.control_tabs.setCurrentIndex(1)
+    app.processEvents()
     assert window.task_toolbar.isVisible() and not window.file_toolbar.isVisible()
     assert all(window.task_toolbar.widgetForAction(action).isVisible() for action in task_actions)
-    window.control_tabs.setCurrentIndex(0)
-    app.processEvents()
-    assert window.file_toolbar.isVisible() and not window.task_toolbar.isVisible()
     assert window.zoom_out_button.isVisible()
     assert window.zoom_in_button.isVisible()
     assert window.ai_button.isVisible()
@@ -704,6 +705,8 @@ def test_toolbar_labels_are_optional_and_persist(app, tmp_path, monkeypatch):
     assert window.task_toolbar.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
     assert all(window.file_toolbar.widgetForAction(action).toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
                for action in window.file_toolbar.actions())
+    window.control_tabs.setCurrentIndex(1)
+    app.processEvents()
     assert all(window.task_toolbar.widgetForAction(action).isVisible() for action in window.task_toolbar.actions())
     window.control_tabs.setCurrentIndex(0)
     app.processEvents()

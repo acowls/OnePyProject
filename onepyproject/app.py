@@ -1269,8 +1269,7 @@ class MainWindow(QMainWindow):
         self.control_tabs.setDocumentMode(True)
         self.control_tabs.addTab(self.file_toolbar, "File")
         self.control_tabs.addTab(self.task_toolbar, "Project")
-        # Project actions are the normal working view; File remains the first tab.
-        self.control_tabs.setCurrentIndex(1)
+        self.control_tabs.setCurrentIndex(0)
         zoom_style = """
             QToolButton { color: #f3f7fb; background: transparent; border: 0;
                           padding: 2px 6px; font-size: 16px; font-weight: bold; }
