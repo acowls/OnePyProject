@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from PySide6.QtCore import QEvent, QStringListModel, Qt, QTimer
+from PySide6.QtCore import QEvent, QStringListModel, Qt, QTimer, Signal
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QCompleter, QPlainTextEdit
 
@@ -23,6 +23,7 @@ def _mention(name: str) -> str:
 
 class ResourceMentionEdit(QPlainTextEdit):
     """Complete @mentions without changing the project's resource sheet."""
+    submitRequested = Signal()
 
     def __init__(self, window, parent=None):
         super().__init__(parent)
@@ -140,6 +141,12 @@ class ResourceMentionEdit(QPlainTextEdit):
             self.completer.popup().hide()
             self.setFocus(Qt.FocusReason.OtherFocusReason)
             return True
+        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and
+                event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier == Qt.KeyboardModifier.ShiftModifier):
+            self.completer.popup().hide()
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.insertPlainText("\n")
+            return True
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
             return self._choose_current()
         if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
@@ -154,8 +161,17 @@ class ResourceMentionEdit(QPlainTextEdit):
         return False
 
     def keyPressEvent(self, event):
-        if not self._popup_key(event):
-            super().keyPressEvent(event)
+        if self._popup_key(event):
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+            if modifiers == Qt.KeyboardModifier.NoModifier:
+                self.submitRequested.emit()
+                return
+            if modifiers == Qt.KeyboardModifier.ShiftModifier:
+                self.insertPlainText("\n")
+                return
+        super().keyPressEvent(event)
 
     def eventFilter(self, watched, event):
         if watched in (self.completer.popup(), self.completer.popup().viewport()) and self._popup_key(event):

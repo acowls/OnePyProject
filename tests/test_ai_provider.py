@@ -213,7 +213,8 @@ def test_history_prompt_and_cached_tokens_are_sent_and_reported():
             calls.update(kwargs)
             return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
                 content=json.dumps(body), refusal=None))], usage=SimpleNamespace(prompt_tokens=90, completion_tokens=10,
-                    prompt_tokens_details=SimpleNamespace(cached_tokens=25)))
+                    prompt_tokens_details=SimpleNamespace(cached_tokens=25, cache_write_tokens=45),
+                    completion_tokens_details=SimpleNamespace(reasoning_tokens=4)))
         def close(self):
             self.transport.close()
     history = [{"role": "user", "content": "First request"}, {"role": "assistant", "content": "Please clarify"}]
@@ -231,6 +232,29 @@ def test_history_prompt_and_cached_tokens_are_sent_and_reported():
     assert "A link to a summary supports only FS or SS" in system_prompt
     assert calls["reasoning_effort"] == "high"
     assert result.prompt_tokens == 90 and result.completion_tokens == 10 and result.cached_prompt_tokens == 25
+    assert result.reasoning_tokens == 4
+    assert result.cache_write_tokens == 45
+
+
+@pytest.mark.parametrize("cache_write, expected", [(None, None), (0, 0), (17, 17), (-1, None), (True, None)])
+def test_cache_write_tokens_are_optional_and_validated(cache_write, expected):
+    snapshot = make_snapshot(Plan(tasks=[Task(1, "Design")]))
+    body = {"schema_version": "1", "snapshot_revision": snapshot.revision, "message": "Which task?",
+            "needs_clarification": True, "operations": []}
+    class Client:
+        def __init__(self, **kwargs):
+            self.transport = kwargs["http_client"]
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+        def create(self, **kwargs):
+            return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
+                content=json.dumps(body), refusal=None))], usage=SimpleNamespace(
+                    prompt_tokens=90, completion_tokens=10,
+                    prompt_tokens_details=SimpleNamespace(cache_write_tokens=cache_write)))
+        def close(self):
+            self.transport.close()
+    result = request_proposal(FoundryConfig("https://demo.openai.azure.com", "model"), "key", snapshot,
+                              "Change", client_factory=Client)
+    assert result.cache_write_tokens == expected
 
 
 def test_discovery_uses_only_guarded_key_authenticated_get():

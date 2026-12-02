@@ -12,8 +12,8 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QProcess, QSettings, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
-                               QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
-                               QPushButton, QToolButton, QVBoxLayout, QWidget, QWidgetAction)
+                               QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
+                               QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QToolButton, QVBoxLayout, QWidget, QWidgetAction)
 
 from .diff import compare_plans
 from .mentions import ResourceMentionEdit
@@ -21,6 +21,18 @@ from .proposals import ProposalError, make_snapshot, plan_revision
 from .provider import (DEFAULT_BASE_PROMPT, EFFORTS, MAX_BASE_PROMPT, CredentialStore, ProviderError, discover_models,
                        normalize_config, normalize_gemini_config, request_gemini_proposal, request_proposal,
                        validate_api_key)
+
+
+DEFAULT_CONTEXT_WINDOW = 1_000_000
+MAX_CONTEXT_WINDOW = 2_000_000_000
+
+
+def _context_window(preferences, provider):
+    try:
+        value = int(preferences.value(f"ai/{provider}/context_window", DEFAULT_CONTEXT_WINDOW))
+        return value if 0 < value <= MAX_CONTEXT_WINDOW else DEFAULT_CONTEXT_WINDOW
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_CONTEXT_WINDOW
 
 
 def _model_key(endpoint):
@@ -73,6 +85,220 @@ class _StatusLabel(QLabel):
         self.setVisible(bool(text))
 
 
+class _ConversationRow(QWidget):
+    def __init__(self, role, text):
+        super().__init__()
+        self.role = role
+        self.setObjectName("ai_message_row")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        row.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.label = QLabel(text)
+        self.label.setObjectName("ai_message_text")
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
+        self.label.setWordWrap(True)
+        self.label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse |
+                                           Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        self.label.setAccessibleName(f"{role}: {text}")
+        if role == "You":
+            bubble = QFrame()
+            bubble.setObjectName("ai_user_bubble")
+            bubble_layout = QVBoxLayout(bubble)
+            bubble_layout.setContentsMargins(12, 9, 12, 9)
+            bubble_layout.addWidget(self.label)
+            row.addWidget(bubble)
+        else:
+            if role == "System":
+                self.icon = QLabel()
+                self.icon.setObjectName("ai_system_icon")
+                self.icon.setPixmap(_icon("system").pixmap(QSize(14, 14)))
+                self.icon.setAccessibleName("System message")
+                row.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignTop)
+            row.addWidget(self.label, 1)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.role == "You":
+            margin = round(self.width() * 0.05)
+            if self.layout().contentsMargins().left() != margin:
+                self.layout().setContentsMargins(margin, 0, 0, 0)
+
+
+class _ConversationView(QScrollArea):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("ai_response")
+        self.setAccessibleName("AI session conversation")
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.messages = []
+        self._following = True
+        self._scrolling_to_end = False
+        self.verticalScrollBar().valueChanged.connect(self._scroll_changed)
+        self.verticalScrollBar().rangeChanged.connect(self._scroll_range_changed)
+        content = QWidget()
+        content.setObjectName("ai_conversation")
+        self.rows = QVBoxLayout(content)
+        self.rows.setContentsMargins(2, 4, 2, 4)
+        self.rows.setSpacing(14)
+        self.rows.addStretch()
+        self.setWidget(content)
+
+    def append_message(self, role, text):
+        row = _ConversationRow(role, text)
+        self.messages.append(row)
+        self.rows.insertWidget(self.rows.count() - 1, row)
+
+    def _scroll_changed(self, value):
+        if not self._scrolling_to_end:
+            self._following = value >= self.verticalScrollBar().maximum() - 1
+
+    def _scroll_range_changed(self, minimum, maximum):
+        if minimum == maximum:
+            self._following = True
+        if self._following:
+            self._scrolling_to_end = True
+            try:
+                self.verticalScrollBar().setValue(maximum)
+            finally:
+                self._scrolling_to_end = False
+
+    def toPlainText(self):
+        return "\n\n".join(row.label.text() for row in self.messages)
+
+    def clear(self):
+        for row in self.messages:
+            self.rows.removeWidget(row)
+            row.setParent(None)
+            row.deleteLater()
+        self.messages.clear()
+        self._following = True
+
+
+def _compact_tokens(value):
+    if value is None:
+        return "—"
+    return f"{(value + 500) // 1000}k" if value > 2000 else f"{value:,}"
+
+
+def _usage_value(value):
+    return f"{value:,}" if value is not None else "Not reported"
+
+
+class UsageDetailsDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("AI usage details")
+        self.setAccessibleName("AI usage details")
+        self.setStyleSheet("""
+            QDialog { background: #1f1f1f; }
+            QFrame#usage_card { background: #2a2a2a; border: 0; border-radius: 9px; }
+            QLabel { background: transparent; color: #f2f2f2; }
+            QLabel#usage_heading, QLabel#usage_label { color: #b3b3b3; }
+            QLabel#usage_value { color: #f2f2f2; }
+            QProgressBar { background: #383838; border: 0; border-radius: 3px; height: 6px; }
+            QProgressBar::chunk { background: #35a9f4; border-radius: 3px; }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(9)
+        context, context_layout = self._card()
+        context_layout.addWidget(self._label("Estimated last request context", "usage_heading"))
+        self.context_value = self._label("", "usage_value")
+        context_layout.addWidget(self.context_value)
+        self.context_progress = QProgressBar()
+        self.context_progress.setRange(0, 1000)
+        self.context_progress.setFixedHeight(6)
+        self.context_progress.setTextVisible(False)
+        self.context_progress.setAccessibleName("Estimated context usage")
+        context_layout.addWidget(self.context_progress)
+        self.context_note = self._label("", "usage_label")
+        self.context_note.setWordWrap(True)
+        context_layout.addWidget(self.context_note)
+        layout.addWidget(context)
+        counts = QHBoxLayout()
+        counts.setSpacing(8)
+        self.count_values = {}
+        for key, title in (("messages", "Messages"), ("user", "User"), ("assistant", "Assistant")):
+            card, card_layout = self._card()
+            card_layout.addWidget(self._label(title, "usage_label"))
+            self.count_values[key] = self._label("0", "usage_value")
+            card_layout.addWidget(self.count_values[key])
+            counts.addWidget(card, 1)
+        layout.addLayout(counts)
+        self.total_values = self._usage_card(layout, "Session totals (reported)")
+        self.last_values = self._usage_card(layout, "Last assistant response")
+        self.note = self._label("* Partial total: not every response reported this value.", "usage_label")
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        self.resize(510, 400)
+
+    @staticmethod
+    def _label(text, name):
+        label = QLabel(text)
+        label.setObjectName(name)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        return label
+
+    @staticmethod
+    def _card():
+        frame = QFrame()
+        frame.setObjectName("usage_card")
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(12, 9, 12, 9)
+        layout.setSpacing(4)
+        return frame, layout
+
+    def _usage_card(self, parent_layout, title):
+        card, layout = self._card()
+        layout.addWidget(self._label(title, "usage_heading"))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(3)
+        values = {}
+        fields = (("input", "Input"), ("output", "Output"), ("reasoning", "Reasoning"),
+                  ("cached", "Cache read"), ("cache_write", "Cache write"), ("cache_hit", "Cache hit"))
+        for index, (key, label) in enumerate(fields):
+            row, column = divmod(index, 3)
+            grid.addWidget(self._label(label, "usage_label"), row * 2, column)
+            values[key] = self._label("Not reported", "usage_value")
+            grid.addWidget(values[key], row * 2 + 1, column)
+            grid.setColumnStretch(column, 1)
+        layout.addLayout(grid)
+        parent_layout.addWidget(card)
+        return values
+
+    def update_usage(self, messages, totals, last, complete, context_window, provider):
+        roles = [row.role for row in messages]
+        for key, value in (("messages", len(roles)), ("user", roles.count("You")), ("assistant", roles.count("AI"))):
+            self.count_values[key].setText(f"{value:,}")
+        for widgets, data, completeness in ((self.total_values, totals, complete), (self.last_values, last, None)):
+            for key in ("input", "output", "reasoning", "cached", "cache_write"):
+                value = data[key]
+                partial = completeness is not None and value is not None and not completeness[key]
+                widgets[key].setText(_usage_value(value) + ("*" if partial else ""))
+            input_tokens, cached = data["input"], data["cached"]
+            valid = (input_tokens is not None and input_tokens > 0 and cached is not None and cached <= input_tokens
+                     and (completeness is None or (completeness["input"] and completeness["cached"])))
+            widgets["cache_hit"].setText(f"{cached / input_tokens * 100:.1f}%" if valid else "Not reported")
+        self.note.setVisible(any(totals[key] is not None and not complete[key] for key in totals))
+        input_tokens, output_tokens = last["input"], last["output"]
+        if input_tokens is None:
+            self.context_value.setText(f"Not reported / {context_window:,}")
+            self.context_progress.setValue(0)
+            self.context_note.setText(f"{provider}: input tokens not reported; limit is configured in AI settings.")
+        else:
+            estimate = input_tokens + (output_tokens or 0)
+            percentage = estimate / context_window * 100
+            self.context_value.setText(f"{estimate:,} / {context_window:,}")
+            self.context_progress.setValue(min(1000, round(percentage * 10)))
+            detail = "input + output" if output_tokens is not None else "input only; output not reported"
+            self.context_note.setText(f"{percentage:.1f}% estimated ({detail}); {provider} limit from AI settings.")
+
+
 def _readable_placeholder(widget):
     palette = widget.palette()
     color = "#aeb8c2" if palette.color(QPalette.ColorRole.Base).lightness() < 128 else "#657584"
@@ -108,9 +334,11 @@ class AISettingsDialog(QDialog):
             field.setMinimumHeight(field.sizeHint().height())
             _readable_placeholder(field)
         self.remember = QCheckBox("Remember the key in the operating-system credential store")
+        self.foundry_context_window = self._context_input("foundry")
         self.foundry_rows = []
         for label, widget in (("Foundry endpoint", self.endpoint), ("Deployment", self.deployment),
-                              ("API key", self.key), ("", self.remember)):
+                              ("API key", self.key), ("", self.remember),
+                              ("Context window (tokens)", self.foundry_context_window)):
             form.addRow(label, widget)
             self.foundry_rows.append((form.labelForField(widget), widget))
         self.project = QLineEdit(preferences.value("ai/gemini/project", "", type=str))
@@ -119,9 +347,10 @@ class AISettingsDialog(QDialog):
         self.location.setPlaceholderText("global or us-central1")
         self.gemini_model = QLineEdit(preferences.value("ai/gemini/model", "google/gemini-3.5-flash", type=str))
         self.gemini_model.setPlaceholderText("google/gemini-3.5-flash")
+        self.gemini_context_window = self._context_input("gemini")
         self.gemini_rows = []
         for label, widget in (("Google Cloud project ID", self.project), ("Location", self.location),
-                              ("Gemini model", self.gemini_model)):
+                              ("Gemini model", self.gemini_model), ("Context window (tokens)", self.gemini_context_window)):
             widget.setMinimumHeight(widget.sizeHint().height())
             _readable_placeholder(widget)
             form.addRow(label, widget)
@@ -167,6 +396,15 @@ class AISettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self._provider_changed()
+
+    def _context_input(self, provider):
+        field = QSpinBox()
+        field.setRange(1, MAX_CONTEXT_WINDOW)
+        field.setGroupSeparatorShown(True)
+        field.setValue(_context_window(self.preferences, provider))
+        field.setAccessibleName(f"{provider.title()} context window in tokens")
+        field.setToolTip("Configured model context limit; used only for the usage estimate.")
+        return field
 
     def _provider_changed(self, *_):
         is_gemini = self.provider.currentData() == "gemini"
@@ -291,6 +529,8 @@ class AISettingsDialog(QDialog):
                 self.preferences.setValue("ai/deployment", config.deployment)
                 self.preferences.setValue(_model_key(config.endpoint), json.dumps(names))
             self.preferences.setValue("ai/base_prompt", base_prompt)
+            self.preferences.setValue("ai/foundry/context_window", self.foundry_context_window.value())
+            self.preferences.setValue("ai/gemini/context_window", self.gemini_context_window.value())
             self.preferences.sync()
             if self.preferences.status() != QSettings.Status.NoError:
                 raise ProviderError("Could not save AI settings in user preferences.")
@@ -364,13 +604,23 @@ class AIAssistantDock(QDockWidget):
         self._discovered_endpoint = ""
         self.effort = None
         self.history = []
-        self._usage = {"input": None, "output": None, "cached": None}
+        self._usage = dict.fromkeys(("input", "output", "cached", "reasoning", "cache_write"))
+        self._last_usage = self._usage.copy()
+        self._usage_complete = dict.fromkeys(self._usage, True)
+        self._pending_provider = self._last_usage_provider = None
+        self._usage_dialog = None
 
         content = QWidget()
         content.setStyleSheet("""
             QWidget { color: #24354a; background: #f5f7fa; }
             QPlainTextEdit { color: #24354a; background: #ffffff; border: 1px solid #b9c7d2; border-radius: 3px; padding: 4px; }
-            QPlainTextEdit#ai_response { background: transparent; border: 0; padding: 4px 2px; }
+            QScrollArea#ai_response { background: transparent; border: 0; }
+            QWidget#ai_conversation, QWidget#ai_message_row, QLabel#ai_message_text, QLabel#ai_system_icon {
+                background: transparent;
+            }
+            QFrame#ai_user_bubble { background: #fff8dc; border: 0; border-radius: 10px; }
+            QToolButton#ai_usage { color: #536b7e; background: transparent; border: 0; padding: 2px 4px; }
+            QToolButton#ai_usage:hover { background: #e6edf2; }
             QPushButton { color: #17334a; background: #e8f0f6; border: 1px solid #a3b3bf; border-radius: 4px; padding: 5px; }
             QPushButton:hover { background: #d2e5f3; }
             QPushButton:disabled { color: #81909d; background: #e3e8ec; }
@@ -393,13 +643,14 @@ class AIAssistantDock(QDockWidget):
             }
         """)
         layout = QVBoxLayout(content)
-        self.usage = QLabel("Tokens: not reported")
-        self.usage.setWordWrap(True)
-        layout.addWidget(self.usage)
-        self.response = QPlainTextEdit()
-        self.response.setObjectName("ai_response")
-        self.response.setReadOnly(True)
-        self.response.setAccessibleName("AI session conversation")
+        self.usage = QToolButton()
+        self.usage.setObjectName("ai_usage")
+        self.usage.setToolTip("Reported session tokens. Click for usage details.")
+        self.usage.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.usage.clicked.connect(self.show_usage_details)
+        self.usage.hide()
+        layout.addWidget(self.usage, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.response = _ConversationView()
         layout.addWidget(self.response, 1)
         self.status = _StatusLabel()
         self.status.setWordWrap(True)
@@ -426,6 +677,8 @@ class AIAssistantDock(QDockWidget):
         self.prompt.setObjectName("ai_prompt")
         self.prompt.setPlaceholderText("Ask for a change or refine the preview…")
         self.prompt.setAccessibleName("Ask AI")
+        self.prompt.setToolTip("Enter to send; Shift+Enter for a new line")
+        self.prompt.submitRequested.connect(self.start_request)
         self.prompt.setMaximumHeight(110)
         _readable_placeholder(self.prompt)
         composer = QWidget()
@@ -488,7 +741,8 @@ class AIAssistantDock(QDockWidget):
         self._set_buttons()
 
     def _append(self, who, text):
-        self.response.appendPlainText(f"{who}:\n{text}\n")
+        self.response.append_message(who, text)
+        self._update_usage_dialog()
 
     @staticmethod
     def _selector_menu_style():
@@ -713,6 +967,7 @@ class AIAssistantDock(QDockWidget):
                     self.session_key = dialog.session_key
                 self.effort = None
                 self._update_controls()
+                self._update_usage_dialog()
                 self.status.setText("AI settings saved.")
         finally:
             dialog.key.clear()
@@ -806,6 +1061,7 @@ class AIAssistantDock(QDockWidget):
         self._busy, self._cancelled = True, False
         self._pending_auto = self.auto_accept and self.window.ai_preview is None
         self._pending_prompt = prompt
+        self._pending_provider = provider
         self._append("You", prompt)
         self.prompt.clear()
         self._set_buttons()
@@ -846,22 +1102,47 @@ class AIAssistantDock(QDockWidget):
             self._set_buttons()
             self.status.setText("Cancelled locally. The request may still complete and incur service charges.")
 
-    def _record_usage(self, result):
+    def _record_usage(self, result, provider=None):
         values = {"input": result.prompt_tokens, "output": result.completion_tokens,
-                  "cached": result.cached_prompt_tokens}
-        def describe(items):
-            return ", ".join(f"{name} {value if value is not None else 'not reported'}" for name, value in items.items())
+                  "cached": result.cached_prompt_tokens, "reasoning": result.reasoning_tokens,
+                  "cache_write": result.cache_write_tokens}
         for name, value in values.items():
             if type(value) is int and value >= 0:
                 self._usage[name] = (self._usage[name] or 0) + value
-        self.usage.setText(f"Last: {describe(values)}\nSession reported totals: {describe(self._usage)}")
+            else:
+                values[name] = None
+                self._usage_complete[name] = False
+        self._last_usage = values
+        self._last_usage_provider = provider or _provider(self.window.preferences)
+        input_tokens, output_tokens = self._usage["input"], self._usage["output"]
+        if input_tokens is not None or output_tokens is not None:
+            self.usage.setText(f"↑ {_compact_tokens(input_tokens)}   ↓ {_compact_tokens(output_tokens)}")
+            self.usage.setAccessibleName(f"Reported session tokens: input {_usage_value(input_tokens)}, "
+                                         f"output {_usage_value(output_tokens)}. Show usage details")
+            self.usage.show()
+        self._update_usage_dialog()
+
+    def _update_usage_dialog(self):
+        if self._usage_dialog is not None:
+            provider = self._last_usage_provider or _provider(self.window.preferences)
+            name = "Gemini" if provider == "gemini" else "Foundry"
+            self._usage_dialog.update_usage(self.response.messages, self._usage, self._last_usage, self._usage_complete,
+                                            _context_window(self.window.preferences, provider), name)
+
+    def show_usage_details(self):
+        if self._usage_dialog is None:
+            self._usage_dialog = UsageDetailsDialog(self)
+        self._update_usage_dialog()
+        self._usage_dialog.show()
+        self._usage_dialog.raise_()
+        self._usage_dialog.activateWindow()
 
     def _finished(self, request_id, result, error):
         if request_id != self._request_id:
             return
         self._busy = False
         if result is not None:
-            self._record_usage(result)
+            self._record_usage(result, self._pending_provider)
         if self._cancelled:
             self._append("System", "Request cancelled; no changes were applied.")
             self.status.setText("Request cancelled; any earlier preview remains available.")
@@ -954,15 +1235,20 @@ class AIAssistantDock(QDockWidget):
         self._conversation_source, self._conversation_revision = self.window.plan, plan_revision(self.window.plan)
         self.changes.clear()
         self.changes.hide()
-        self._append("System", "Changes accepted as one undoable action.")
+        self._append("System", "Changes accepted")
         self.status.setText("Changes applied. Save the project when ready.")
         self._set_buttons()
 
     def _reset_conversation(self):
         self.history.clear()
         self.response.clear()
-        self._usage = {"input": None, "output": None, "cached": None}
-        self.usage.setText("Tokens: not reported")
+        self._usage = dict.fromkeys(("input", "output", "cached", "reasoning", "cache_write"))
+        self._last_usage = self._usage.copy()
+        self._usage_complete = dict.fromkeys(self._usage, True)
+        self._pending_provider = self._last_usage_provider = None
+        self.usage.hide()
+        self.usage.setText("")
+        self._update_usage_dialog()
         self._snapshot = self._source_plan = None
         self._conversation_source = self._conversation_revision = None
         self.auto_accept = False

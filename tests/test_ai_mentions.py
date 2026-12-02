@@ -1,5 +1,6 @@
 import copy
 import os
+import threading
 
 import pytest
 
@@ -76,6 +77,48 @@ def test_mention_filters_case_insensitively_and_accepts_with_enter(assistant, ap
     assert editor.toPlainText() == "Assign @Craig"
     assert not editor.completer.popup().isVisible()
     assert assistant.window.plan == before and not assistant.window.dirty
+
+
+@pytest.mark.parametrize("target_popup", [False, True])
+def test_shift_enter_with_mention_popup_inserts_newline_without_selecting(assistant, app, target_popup):
+    editor = assistant.prompt
+    QTest.keyClicks(editor, "Assign @cr")
+    refresh(app)
+    assert editor.completer.popup().isVisible()
+    target = editor.completer.popup() if target_popup else editor
+    QTest.keyClick(target, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    refresh(app)
+    assert editor.toPlainText() == "Assign @cr\n"
+    assert not editor.completer.popup().isVisible()
+
+
+def test_enter_submits_shift_enter_adds_newline_and_busy_enter_does_not_cancel(assistant, app, monkeypatch):
+    config = normalize_config("https://example.openai.azure.com", "model")
+    assistant.window.preferences.setValue("ai/endpoint", config.endpoint)
+    assistant.window.preferences.setValue("ai/deployment", config.deployment)
+    assistant.session_endpoint, assistant.session_key = config.endpoint, "secret"
+    assistant.session_provider = "foundry"
+    monkeypatch.setattr(ConsentDialog, "exec", lambda dialog: QDialog.DialogCode.Accepted)
+    release, received = threading.Event(), []
+    def provider(config, key, snapshot, prompt, **kwargs):
+        received.append(prompt)
+        assert release.wait(3)
+        return AIResult("OK", True, None, None)
+    monkeypatch.setattr("onepyproject.ai.ui.request_proposal", provider)
+    editor = assistant.prompt
+    QTest.keyClicks(editor, "First line")
+    QTest.keyClick(editor, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    QTest.keyClicks(editor, "Second line")
+    assert editor.toPlainText() == "First line\nSecond line"
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    assert assistant._busy and editor.toPlainText() == ""
+    QTest.keyClicks(editor, "Next request")
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    assert assistant._busy and not assistant._cancelled and editor.toPlainText() == "Next request"
+    release.set()
+    assistant._thread.join(3)
+    refresh(app)
+    assert received == ["First line\nSecond line"]
 
 
 def test_arrow_and_tab_select_quoted_multiword_resource(assistant, app):
@@ -183,7 +226,7 @@ def test_selected_mention_is_sent_as_plain_prompt(assistant, app, monkeypatch):
     QTest.keyClicks(assistant.prompt, "Assign @cr")
     refresh(app)
     QTest.keyClick(assistant.prompt, Qt.Key.Key_Return)
-    assistant.start_request()
+    QTest.keyClick(assistant.prompt, Qt.Key.Key_Return)
     assistant._thread.join(3)
     refresh(app)
     assert received[0][0] == "Assign @Craig"

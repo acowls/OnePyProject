@@ -10,8 +10,8 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPalette
-from PySide6.QtCore import QDate, QLocale, QPoint, QSettings, QSize, QTime, QTimer, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPalette, QWheelEvent
+from PySide6.QtCore import QDate, QLocale, QPoint, QPointF, QSettings, QSize, QTime, QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QApplication, QComboBox, QColorDialog, QDialog, QDoubleSpinBox, QFileDialog, QLineEdit, QMessageBox,
                                QPushButton, QStyle, QStyleOptionComboBox)
@@ -638,10 +638,10 @@ def test_toolbar_actions_are_icon_only_with_accessible_names(app, tmp_path):
     assert [window.control_tabs.tabText(i) for i in range(window.control_tabs.count())] == ["File", "Project"]
     assert window.control_tabs.widget(0) is window.file_toolbar
     assert window.control_tabs.widget(1) is window.task_toolbar
-    assert window.control_tabs.currentIndex() == 1
+    assert window.control_tabs.currentIndex() == 0
     assert [action.text() for action in file_actions] == ["New", "Open", "Save", "Save As", "Import", "Export"]
     assert [action.text() for action in task_actions] == [
-        "Settings", "Resources", "Assign", "+ Task", "Edit", "Delete", "Undo", "Redo", "Link", "Unlink", "Indent", "Outdent"]
+        "Resources", "Assign", "+ Task", "Edit", "Delete", "Undo", "Redo", "Link", "Unlink", "Indent", "Outdent"]
     assert all(not action.icon().isNull() for action in file_actions + task_actions)
     for toolbar, actions in ((window.file_toolbar, file_actions), (window.task_toolbar, task_actions)):
         assert toolbar.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
@@ -657,18 +657,28 @@ def test_toolbar_actions_are_icon_only_with_accessible_names(app, tmp_path):
     assert window.zoom_out_button.parent() is window.statusBar()
     assert window.zoom_in_button.parent() is window.statusBar()
     assert window.ai_button.parent() is window.statusBar()
+    assert window.settings_button.parent() is window.statusBar()
+    assert window.settings_button.accessibleName() == "Settings" and not window.settings_button.icon().isNull()
     assert window.ai_button.accessibleName() == "AI assistant" and not window.ai_button.icon().isNull()
     window.resize(1000, 700)
     window.show()
     app.processEvents()
+    assert window.file_toolbar.isVisible() and not window.task_toolbar.isVisible()
+    assert all(window.file_toolbar.widgetForAction(action).isVisible() for action in file_actions)
+    window.control_tabs.setCurrentIndex(1)
+    app.processEvents()
     assert window.task_toolbar.isVisible() and not window.file_toolbar.isVisible()
     assert all(window.task_toolbar.widgetForAction(action).isVisible() for action in task_actions)
-    window.control_tabs.setCurrentIndex(0)
-    app.processEvents()
-    assert window.file_toolbar.isVisible() and not window.task_toolbar.isVisible()
     assert window.zoom_out_button.isVisible()
     assert window.zoom_in_button.isVisible()
     assert window.ai_button.isVisible()
+    assert window.settings_button.isVisible()
+    assert window.settings_button.x() < window.status_message.x() < window.zoom_out_button.x()
+    assert window.status_message.text() == window.statusBar().currentMessage()
+    assert "MPP support is experimental" not in window.status_message.text()
+    window.statusBar().showMessage("Temporary message", 5000)
+    app.processEvents()
+    assert window.settings_button.isVisible() and window.status_message.text() == "Temporary message"
     assert window.zoom_in_button.x() < window.ai_button.x()
     window.close()
 
@@ -688,13 +698,15 @@ def test_toolbar_labels_are_optional_and_persist(app, tmp_path, monkeypatch):
         dialog.show_icon_labels.setChecked(True)
         return QDialog.DialogCode.Accepted
     monkeypatch.setattr(SettingsDialog, "exec", show_names)
-    window.settings()
+    window.settings_button.click()
     app.processEvents()
     assert window.show_icon_labels
     assert window.file_toolbar.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
     assert window.task_toolbar.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
     assert all(window.file_toolbar.widgetForAction(action).toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
                for action in window.file_toolbar.actions())
+    window.control_tabs.setCurrentIndex(1)
+    app.processEvents()
     assert all(window.task_toolbar.widgetForAction(action).isVisible() for action in window.task_toolbar.actions())
     window.control_tabs.setCurrentIndex(0)
     app.processEvents()
@@ -712,6 +724,27 @@ def test_toolbar_labels_are_optional_and_persist(app, tmp_path, monkeypatch):
     hidden = MainWindow(QSettings(path, QSettings.Format.IniFormat))
     assert hidden.file_toolbar.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
     assert hidden.task_toolbar.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
+    window.close()
+
+
+def test_tab_strip_background_matches_tabs(app, tmp_path):
+    window = MainWindow(QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat))
+    window.resize(1000, 700)
+    window.show()
+    app.processEvents()
+    tabs = window.control_tabs
+    bar = tabs.tabBar()
+    for index in range(tabs.count()):
+        tabs.setCurrentIndex(index)
+        app.processEvents()
+        pixmap = tabs.grab()
+        image = pixmap.toImage()
+        scale = pixmap.devicePixelRatio()
+        y = round((bar.y() + 3) * scale)
+        first_tab_x = round((bar.x() + bar.tabRect(0).left() + 3) * scale)
+        empty_x = round((bar.x() + bar.tabRect(bar.count() - 1).right() + 20) * scale)
+        assert image.pixelColor(first_tab_x, y).name() == "#111111"
+        assert image.pixelColor(empty_x, y).name() == "#111111"
     window.close()
 
 
@@ -932,6 +965,51 @@ def test_flat_color_icons_render_at_retina_resolution(app):
         image = icon.pixmap(QSize(20, 20), 2.0)
         assert image.width() == 40 and image.height() == 40, name
         assert image.devicePixelRatio() == 2.0, name
+
+
+def test_gantt_wheel_scrolls_like_task_list(app, tmp_path):
+    window = MainWindow(QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat))
+    window.plan = Plan(tasks=[Task(i, f"Task {i}") for i in range(1, 81)])
+    window.resize(1000, 500)
+    window.show()
+    window.refresh()
+    app.processEvents()
+    vertical = window.tree.verticalScrollBar()
+    horizontal = window.chart_area.horizontalScrollBar()
+    assert vertical.maximum() > 0 and horizontal.maximum() > 0
+
+    def wheel(target, pixel=QPoint(), angle=QPoint(), modifiers=Qt.KeyboardModifier.NoModifier):
+        pos = QPointF(target.mapFrom(window.chart_area.viewport(), QPoint(20, 60))
+                      if target is window.gantt else QPoint(20, 60))
+        event = QWheelEvent(pos, QPointF(target.mapToGlobal(pos.toPoint())), pixel, angle,
+                            Qt.MouseButton.NoButton, modifiers, Qt.ScrollPhase.ScrollUpdate, False)
+        QApplication.sendEvent(target, event)
+        app.processEvents()
+
+    for pixel, angle in ((QPoint(), QPoint(0, -120)), (QPoint(0, -30), QPoint(0, -120))):
+        vertical.setValue(0)
+        wheel(window.tree.viewport(), pixel, angle)
+        expected = vertical.value()
+        assert expected > 0
+        for target in (window.chart_area.viewport(), window.gantt):
+            vertical.setValue(0)
+            horizontal.setValue(horizontal.maximum() // 2)
+            previous_horizontal = horizontal.value()
+            wheel(target, pixel, angle)
+            assert vertical.value() == expected
+            assert horizontal.value() == previous_horizontal
+            wheel(target, -pixel, -angle)
+            assert vertical.value() == 0
+
+    vertical.setValue(0)
+    horizontal.setValue(horizontal.maximum() // 2)
+    previous_horizontal = horizontal.value()
+    wheel(window.chart_area.viewport(), angle=QPoint(-120, 0))
+    assert horizontal.value() != previous_horizontal and vertical.value() == 0
+    previous_horizontal = horizontal.value()
+    wheel(window.chart_area.viewport(), angle=QPoint(-120, -120))
+    assert horizontal.value() != previous_horizontal and vertical.value() > 0
+    window.close()
 
 
 def test_gantt_zoom_preserves_schedule_and_view_center(app, tmp_path):

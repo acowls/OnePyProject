@@ -45,6 +45,8 @@ class AIResult:
     completion_tokens: int | None = None
     candidate_revision: str | None = None
     cached_prompt_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    cache_write_tokens: int | None = None
 
 
 DEFAULT_BASE_PROMPT = "Prefer practical, concise project-plan changes. Ask for clarification when requirements are ambiguous."
@@ -380,9 +382,15 @@ def _request_proposal(endpoint, model, key, snapshot, prompt, *, history=None, b
         cached = getattr(details, "cached_tokens", None)
         if type(cached) is not int or cached < 0:
             cached = None
+        cache_write = getattr(details, "cache_write_tokens", None)
+        if type(cache_write) is not int or cache_write < 0:
+            cache_write = None
+        reasoning = getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None)
+        if type(reasoning) is not int or reasoning < 0:
+            reasoning = None
         return AIResult(proposal["message"], proposal["needs_clarification"], candidate, diff,
                         getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None),
-                        plan_revision(candidate) if candidate is not None else None, cached)
+                        plan_revision(candidate) if candidate is not None else None, cached, reasoning, cache_write)
     except (ProviderError, ProposalError):
         raise
     except Exception as exc:

@@ -10,7 +10,7 @@ from onepyproject.ai.diff import compare_plans
 from onepyproject.ai.preview import ADDED, CHANGED, CHANGED_CELL, REMOVED
 from onepyproject.ai.proposals import FIELDS, ProposalError, apply_operations, make_snapshot, plan_revision
 from onepyproject.ai.provider import AIResult, ProviderError, normalize_config
-from onepyproject.ai.ui import AIAssistantDock, AISettingsDialog, ConsentDialog
+from onepyproject.ai.ui import AIAssistantDock, AISettingsDialog, ConsentDialog, _compact_tokens
 from onepyproject.app import MainWindow
 from onepyproject.model import Plan, Task
 
@@ -150,6 +150,27 @@ def test_gemini_settings_save_provider_without_storing_access_tokens(app, tmp_pa
     assert not dialog.google_login.isHidden() and dialog.endpoint.isHidden()
 
 
+def test_context_limits_are_independent_persistent_and_defaulted(app, tmp_path):
+    preferences = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    dialog = AISettingsDialog(preferences, FakeCredentials())
+    assert dialog.foundry_context_window.value() == dialog.gemini_context_window.value() == 1_000_000
+    dialog.endpoint.setText("https://example.openai.azure.com")
+    dialog.deployment.setText("model")
+    dialog.foundry_context_window.setValue(128_000)
+    dialog.provider.setCurrentIndex(dialog.provider.findData("gemini"))
+    dialog.gemini_context_window.setValue(2_000_000)
+    dialog.project.setText("onepyproject-123")
+    dialog.accept()
+    reopened = AISettingsDialog(preferences, FakeCredentials())
+    assert reopened.foundry_context_window.value() == 128_000
+    assert reopened.gemini_context_window.value() == 2_000_000
+    reopened.foundry_context_window.setValue(64_000)
+    reopened.reject()
+    assert AISettingsDialog(preferences, FakeCredentials()).foundry_context_window.value() == 128_000
+    preferences.setValue("ai/foundry/context_window", "invalid")
+    assert AISettingsDialog(preferences, FakeCredentials()).foundry_context_window.value() == 1_000_000
+
+
 def test_gemini_provider_routes_request_through_google_adapter(window, monkeypatch, app):
     window.preferences.setValue("ai/provider", "gemini")
     window.preferences.setValue("ai/gemini/project", "onepyproject-123")
@@ -197,10 +218,162 @@ def test_ai_docks_right_and_preserves_conversation_when_hidden(window, app):
     app.processEvents()
     assistant = window._ai_dialog
     assert isinstance(assistant, QDockWidget) and window.dockWidgetArea(assistant) == Qt.DockWidgetArea.RightDockWidgetArea
-    assistant.response.setPlainText("Example conversation")
+    assistant._append("You", "Example conversation")
     assistant.close()
     window.open_ai()
     assert assistant.response.toPlainText() == "Example conversation"
+
+
+def test_conversation_bubbles_icons_and_accessibility(window, app):
+    window.show()
+    assistant, _ = configured(window)
+    messages = [("You", "<task>\nKeep this text"), ("AI", "Here is the result"),
+                ("System", "Changes accepted")]
+    for role, text in messages:
+        assistant._append(role, text)
+    for _ in range(3):
+        app.processEvents()
+    rows = assistant.response.messages
+    assert assistant.response.toPlainText() == "<task>\nKeep this text\n\nHere is the result\n\nChanges accepted"
+    for row, (role, text) in zip(rows, messages):
+        assert row.label.text() == text and row.label.accessibleName() == f"{role}: {text}"
+        assert row.label.textFormat() == Qt.TextFormat.PlainText
+        assert row.label.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
+    bubble = rows[0].layout().itemAt(0).widget()
+    assert bubble.objectName() == "ai_user_bubble"
+    assert abs(bubble.x() - rows[0].width() * 0.05) <= 1
+    assert rows[2].icon.pixmap() is not None and not rows[2].icon.pixmap().isNull()
+    assert rows[2].icon.accessibleName() == "System message"
+    assert rows[2].icon.pixmap().deviceIndependentSize().width() == 14
+
+    window.resizeDocks([assistant], [500], Qt.Orientation.Horizontal)
+    for _ in range(3):
+        app.processEvents()
+    assert abs(bubble.x() - rows[0].width() * 0.05) <= 1
+    assistant.clear_session()
+    assert assistant.response.toPlainText() == "" and not assistant.response.messages
+
+
+def test_conversation_scroll_follows_new_messages_without_interrupting_reader(window, app):
+    window.resize(900, 500)
+    window.show()
+    assistant, _ = configured(window)
+    for i in range(30):
+        assistant._append("You" if i % 2 else "AI", f"Message {i} " + "word " * 20)
+        app.processEvents()
+    for _ in range(3):
+        app.processEvents()
+    bar = assistant.response.verticalScrollBar()
+    assert bar.maximum() > 0 and bar.value() == bar.maximum()
+    bar.setValue(0)
+    assistant._append("System", "New message while reading")
+    for _ in range(3):
+        app.processEvents()
+    assert bar.value() == 0
+    bar.setValue(bar.maximum())
+    assistant._append("AI", "New message at the end")
+    for _ in range(3):
+        app.processEvents()
+    assert bar.value() == bar.maximum()
+
+
+def test_conversation_wraps_long_plain_text(window, app):
+    window.show()
+    assistant, _ = configured(window)
+    text = "Long URL: " + "a" * 500 + "\nLast line"
+    assistant._append("You", text)
+    for _ in range(4):
+        app.processEvents()
+    label = assistant.response.messages[0].label
+    assert label.text() == text
+    assert label.height() >= label.heightForWidth(label.width())
+    assert assistant.response.horizontalScrollBar().maximum() == 0
+
+
+@pytest.mark.parametrize("value, expected", [(None, "—"), (0, "0"), (1999, "1,999"), (2000, "2,000"),
+                                               (2001, "2k"), (2500, "3k"), (13364, "13k"), (13500, "14k")])
+def test_compact_token_format(value, expected):
+    assert _compact_tokens(value) == expected
+
+
+def test_usage_summary_and_detail_window(window, app):
+    window.show()
+    assistant, _ = configured(window)
+    assert assistant.usage.isHidden()
+    assistant._record_usage(AIResult("", False, None, None))
+    assert assistant.usage.isHidden()
+    assistant._append("You", "Hello")
+    assistant._append("AI", "Hello back")
+    assistant._append("System", "Done")
+    assistant._record_usage(AIResult("", False, None, None, 13364, 2500, None, 10000, 300))
+    app.processEvents()
+    assert assistant.usage.isVisible() and assistant.usage.text() == "↑ 13k   ↓ 3k"
+    assert "input 13,364" in assistant.usage.accessibleName()
+    assistant.usage.click()
+    app.processEvents()
+    details = assistant._usage_dialog
+    assert details.isVisible() and not details.isModal()
+    assert [details.count_values[key].text() for key in ("messages", "user", "assistant")] == ["3", "1", "1"]
+    assert len({details.count_values[key].parentWidget().y() for key in ("messages", "user", "assistant")}) == 1
+    assert details.last_values["input"].text() == "13,364"
+    assert details.last_values["reasoning"].text() == "300"
+    assert details.last_values["cached"].text() == "10,000"
+    assert details.last_values["cache_hit"].text() == "74.8%"
+    assert details.last_values["cache_write"].text() == "Not reported"
+    assert details.total_values["input"].text() == "13,364*"
+    assert details.total_values["cache_hit"].text() == "Not reported"
+    assistant._append("You", "Another")
+    assert details.count_values["user"].text() == "2"
+    assistant.clear_session()
+    assert assistant.usage.isHidden() and assistant.usage.text() == ""
+    assert details.count_values["messages"].text() == "0"
+    assert details.total_values["input"].text() == "Not reported"
+    details.close()
+
+
+def test_usage_totals_cache_hit_and_missing_values(window, app):
+    assistant, _ = configured(window)
+    assistant._record_usage(AIResult("", False, None, None, 100, 25, None, 40, 5, 20))
+    assistant._record_usage(AIResult("", False, None, None, 200, 35, None, 60, 10, 0))
+    assert assistant.usage.text() == "↑ 300   ↓ 60"
+    assistant.show_usage_details()
+    details = assistant._usage_dialog
+    assert details.total_values["input"].text() == "300"
+    assert details.total_values["output"].text() == "60"
+    assert details.total_values["reasoning"].text() == "15"
+    assert details.total_values["cached"].text() == "100"
+    assert details.total_values["cache_write"].text() == "20"
+    assert details.last_values["cache_write"].text() == "0"
+    assert details.total_values["cache_hit"].text() == "33.3%"
+    assert details.last_values["cache_hit"].text() == "30.0%"
+    assert details.note.isHidden()
+    assistant._record_usage(AIResult("", False, None, None, 100, None, None, None, -1))
+    assert details.total_values["input"].text() == "400"
+    assert details.total_values["output"].text() == "60*"
+    assert details.total_values["cache_write"].text() == "20*"
+    assert details.last_values["cache_write"].text() == "Not reported"
+    assert details.total_values["cache_hit"].text() == "Not reported"
+    assert details.last_values["reasoning"].text() == "Not reported"
+    assert not details.note.isHidden()
+    details.close()
+
+
+def test_context_estimate_uses_last_request_provider_and_configured_limit(window, app):
+    assistant, _ = configured(window)
+    window.preferences.setValue("ai/foundry/context_window", 128_000)
+    window.preferences.setValue("ai/gemini/context_window", 2_000_000)
+    assistant._record_usage(AIResult("", False, None, None, 10_000, 2_000, None, 100, 300, 50), "foundry")
+    window.preferences.setValue("ai/provider", "gemini")
+    assistant.show_usage_details()
+    details = assistant._usage_dialog
+    assert details.context_value.text() == "12,000 / 128,000"
+    assert details.context_note.text() == "9.4% estimated (input + output); Foundry limit from AI settings."
+    assistant._record_usage(AIResult("", False, None, None, 20_000, None, None, None, None, None), "gemini")
+    assert details.context_value.text() == "20,000 / 2,000,000"
+    assert "input only; output not reported" in details.context_note.text()
+    assistant._record_usage(AIResult("", False, None, None), "gemini")
+    assert details.context_value.text() == "Not reported / 2,000,000"
+    details.close()
 
 
 def test_preview_colors_readonly_gantt_and_restore(window, app):
@@ -221,6 +394,7 @@ def test_preview_colors_readonly_gantt_and_restore(window, app):
     assert window.items[30].background(1).color().name() == ADDED
     assert not window.file_toolbar.isEnabled()
     assert all(not action.isEnabled() for action in window.task_toolbar.actions())
+    assert not window.settings_button.isEnabled()
     assert window.ai_button.isEnabled()
     assert not window.items[10].flags() & Qt.ItemFlag.ItemIsEditable
     window.edit_cell(10, 1, "Not allowed")
@@ -231,6 +405,7 @@ def test_preview_colors_readonly_gantt_and_restore(window, app):
     window.clear_ai_preview()
     assert window.plan == baseline and window.selected_uid() == 10
     assert window.task_toolbar.isEnabled() and window.file_toolbar.isEnabled()
+    assert window.settings_button.isEnabled()
     assert window.items[10].flags() & Qt.ItemFlag.ItemIsEditable
 
 
@@ -344,7 +519,7 @@ def test_session_refinement_preview_consent_usage_and_accept(window, monkeypatch
     finish(assistant, app)
     assert assistant.accept.isEnabled() and window.plan.tasks[0].duration == 5 and not window.dirty
     assert window.ai_preview.after.tasks[0].duration == 3
-    assert "cached 40" in assistant.usage.text() and "You:" in assistant.response.toPlainText()
+    assert assistant._usage["cached"] == 40 and "Shorten design" in assistant.response.toPlainText()
     assistant.prompt.setPlainText("Even shorter")
     assistant.start_request()
     finish(assistant, app)
@@ -354,9 +529,10 @@ def test_session_refinement_preview_consent_usage_and_accept(window, monkeypatch
     assert requests[1][2]["base_prompt"] == "Use milestones"
     assert 10 in requests[1][2]["reserved_task_ids"]
     assert window.ai_preview.before.tasks[0].duration == 5 and window.ai_preview.after.tasks[0].duration == 2
-    assert "cached 80" in assistant.usage.text()
+    assert assistant._usage["cached"] == 80
     assistant.accept.click()
     assert window.ai_preview is None and window.plan.tasks[0].duration == 2 and len(window._undo) == 1
+    assert assistant.response.messages[-1].label.text() == "Changes accepted"
     window.undo()
     assert window.plan.tasks[0].duration == 5 and not window.dirty
     assert "Even shorter" in assistant.response.toPlainText()
@@ -444,7 +620,7 @@ def test_ai_composer_has_searchable_model_and_effort_selectors(window):
     assert assistant.prompt.parentWidget().objectName() == "ai_composer"
     assert "QPlainTextEdit#ai_prompt" in assistant.widget().styleSheet()
     assert assistant.response.objectName() == "ai_response"
-    assert "QPlainTextEdit#ai_response" in assistant.widget().styleSheet()
+    assert "QScrollArea#ai_response" in assistant.widget().styleSheet()
     assert "::menu-indicator" in assistant.widget().styleSheet()
     assert assistant.model_search.placeholderText() == "Search models"
     choices = [action for action in assistant.model_menu.actions() if action.property("model_choice")]
@@ -539,7 +715,7 @@ def test_disclosure_is_once_per_endpoint_and_deployment(window, monkeypatch, app
         assistant.start_request()
         finish(assistant, app)
     assert len(calls) == 2
-    assert "cached not reported" in assistant.usage.text()
+    assert assistant._usage["cached"] is None and assistant.usage.isHidden()
 
 
 @pytest.mark.parametrize("automatic", [False, True])
@@ -568,7 +744,7 @@ def test_changed_or_cancelled_background_response_never_stages(window, monkeypat
     finish(assistant, app)
     assert not assistant.accept.isEnabled() and window.ai_preview is None
     assert "cancelled" in assistant.status.text().lower()
-    assert "cached 40" in assistant.usage.text()
+    assert assistant._usage["cached"] == 40
 
 
 def test_response_does_not_discard_an_active_cell_editor(window, monkeypatch, app):

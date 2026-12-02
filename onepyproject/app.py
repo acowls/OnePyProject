@@ -12,14 +12,14 @@ import time
 import unicodedata
 import zlib
 
-from PySide6.QtCore import (QDate, QEvent, QLocale, QObject, QSize, QTime, Qt, QRectF, QRunnable, QThreadPool,
+from PySide6.QtCore import (QDate, QEvent, QLocale, QObject, QPoint, QSize, QTime, Qt, QRectF, QRunnable, QThreadPool,
                             QTimer, QItemSelectionModel, QSettings, QUrl, Signal, Slot)
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QKeySequence, QPainter, QPen,
-                           QPolygonF)
+                           QPolygonF, QRegion, QWheelEvent)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
                                QFrame, QGroupBox, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-                               QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QStyledItemDelegate, QTabWidget, QToolBar, QToolButton, QTreeWidget,
+                               QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QStyledItemDelegate, QTabBar, QTabWidget, QToolBar, QToolButton, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 from PySide6.QtCore import QPointF
 
@@ -951,6 +951,25 @@ class CalendarScrollArea(QScrollArea):
         if window is not None and hasattr(window, "gantt"):
             window.gantt.sync()
 
+    def wheelEvent(self, event):
+        pixel, angle = event.pixelDelta(), event.angleDelta()
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier or not (pixel.y() or angle.y()):
+            super().wheelEvent(event)
+            return
+        # Let the tree interpret vertical wheel and trackpad events itself, so
+        # scrolling behaves exactly as it does over the task list.
+        def wheel_copy(pixel_delta, angle_delta):
+            return QWheelEvent(event.position(), event.globalPosition(), pixel_delta, angle_delta,
+                               event.buttons(), event.modifiers(), event.phase(), event.inverted(),
+                               event.source(), event.pointingDevice())
+
+        vertical = wheel_copy(QPoint(0, pixel.y()), QPoint(0, angle.y()))
+        QApplication.sendEvent(self.window.tree.viewport(), vertical)
+        if pixel.x() or angle.x():
+            horizontal = wheel_copy(QPoint(pixel.x(), 0), QPoint(angle.x(), 0))
+            super().wheelEvent(horizontal)
+        event.accept()
+
 
 class Gantt(QWidget):
     DAY = 26
@@ -961,6 +980,9 @@ class Gantt(QWidget):
         self.origin = date.today()
         self.days = 90
         self.setMinimumHeight(150)
+
+    def wheelEvent(self, event):
+        self.window.chart_area.wheelEvent(event)
 
     def sync(self):
         values = list(self.window.calculated.values())
@@ -1146,6 +1168,19 @@ class Gantt(QWidget):
             painter.drawRoundedRect(QRectF(start, y - height / 2, max(5, finish - start), height), 2, 2)
 
 
+class ControlTabBar(QTabBar):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        # The macOS document-mode tab bar paints its native base over the
+        # stylesheet background. Repaint only the space outside the tabs.
+        empty = QRegion(self.rect())
+        for index in range(self.count()):
+            empty -= QRegion(self.tabRect(index))
+        painter = QPainter(self)
+        painter.setClipRegion(empty)
+        painter.fillRect(self.rect(), QColor("#111111"))
+
+
 class MainWindow(QMainWindow):
     ZOOM_STEPS = (5, 8, 13, 18, 26)
 
@@ -1199,7 +1234,7 @@ class MainWindow(QMainWindow):
         file_actions = (("New", self.new_plan, "new"), ("Open", self.open_plan, "open"),
                         ("Save", self.save, "save"), ("Save As", self.save_as, "save_as"),
                         ("Import", self.open_mpp, "import"), ("Export", self.export_project, "export"))
-        task_actions = (("Settings", self.settings, "settings"), ("Resources", self.manage_resources, "resources"),
+        task_actions = (("Resources", self.manage_resources, "resources"),
                         ("Assign", self.assign_resources, "assign"), ("+ Task", self.add_task, "task"), ("Edit", self.edit_task, "edit"),
                         ("Delete", self.delete_task, "delete"), ("Undo", self.undo, "undo"),
                         ("Redo", self.redo, "redo"), ("Link", self.link_tasks, "link"),
@@ -1227,17 +1262,33 @@ class MainWindow(QMainWindow):
                 toolbar.widgetForAction(action).setAccessibleName(title)
         self.apply_toolbar_labels()
         self.control_tabs = QTabWidget()
+        self.control_tabs.setTabBar(ControlTabBar())
+        self.control_tabs.setObjectName("controlTabs")
+        self.control_tabs.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.control_tabs.tabBar().setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.control_tabs.setDocumentMode(True)
         self.control_tabs.addTab(self.file_toolbar, "File")
         self.control_tabs.addTab(self.task_toolbar, "Project")
-        # Project actions are the normal working view; File remains the first tab.
-        self.control_tabs.setCurrentIndex(1)
+        self.control_tabs.setCurrentIndex(0)
         zoom_style = """
-            QToolButton { color: #17334a; background: #edf3f7; border: 1px solid #a3b3bf;
-                          border-radius: 4px; padding: 2px 6px; font-size: 16px; font-weight: bold; }
-            QToolButton:hover { background: #cfe2f1; }
-            QToolButton:disabled { color: #51616f; background: #dce4e9; }
+            QToolButton { color: #f3f7fb; background: transparent; border: 0;
+                          padding: 2px 6px; font-size: 16px; font-weight: bold; }
+            QToolButton:hover { background: #405464; }
+            QToolButton:disabled { color: #82919d; }
         """
+        self.settings_button = QToolButton()
+        self.settings_button.setIcon(toolbar_icon("settings"))
+        self.settings_button.setIconSize(QSize(20, 20))
+        self.settings_button.setStyleSheet(zoom_style)
+        self.settings_button.setToolTip("Settings")
+        self.settings_button.setAccessibleName("Settings")
+        self.settings_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.settings_button.clicked.connect(self.settings)
+        self.status_message = QLabel()
+        self.status_message.setStyleSheet("color: #f3f7fb; background: transparent;")
+        self.statusBar().messageChanged.connect(self.status_message.setText)
+        self.statusBar().addPermanentWidget(self.settings_button)
+        self.statusBar().addPermanentWidget(self.status_message, 1)
         self.zoom_out_button = QToolButton()
         self.zoom_out_button.setText("−")
         self.zoom_out_button.setStyleSheet(zoom_style)
@@ -1246,7 +1297,7 @@ class MainWindow(QMainWindow):
         self.zoom_out_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.zoom_out_button.clicked.connect(self.zoom_out)
         self.zoom_indicator = QLabel("100%")
-        self.zoom_indicator.setStyleSheet("color: #17334a; background: #edf3f7; border-radius: 3px; padding: 3px 5px;")
+        self.zoom_indicator.setStyleSheet("color: #f3f7fb; background: transparent; padding: 3px 5px;")
         self.zoom_indicator.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.zoom_in_button = QToolButton()
         self.zoom_in_button.setText("+")
@@ -1336,10 +1387,15 @@ class MainWindow(QMainWindow):
         self.tree.itemCollapsed.connect(lambda *_: self.gantt.update())
         self.setStyleSheet("""
             QMainWindow { background: #f5f7fa; }
-            QTabWidget::pane { border: 0; background: #f5f7fa; }
-            QTabBar::tab { color: #425a70; background: #e4ebf1; padding: 6px 18px; }
-            QTabBar::tab:selected { color: #17344c; background: #f5f7fa; font-weight: bold; }
-            QToolBar { spacing: 3px; padding: 7px; background: #f5f7fa; border: 0; }
+            QTabWidget#controlTabs { background: #111111; }
+            QTabWidget#controlTabs::pane { border: 0; background: #252525; }
+            QTabWidget#controlTabs QTabBar { background: #111111; }
+            QTabWidget#controlTabs QTabBar::tab { color: #cccccc; background: #111111; padding: 6px 18px; border-bottom: 2px solid transparent; }
+            QTabWidget#controlTabs QTabBar::tab:selected { color: #ffffff; background: #111111; border-bottom: 2px solid #42a5f5; }
+            QToolBar { spacing: 3px; padding: 7px; background: #252525; border: 0; }
+            QToolBar QToolButton { color: #f3f3f3; }
+            QToolBar QToolButton:hover { background: #404040; }
+            QToolBar QToolButton:disabled { color: #888888; }
             QToolButton { padding: 6px 5px; border-radius: 4px; color: #24354a; }
             QToolButton:hover { background: #dfeaf6; }
             QStatusBar { background: #253444; color: #f3f7fb; }
@@ -1645,7 +1701,7 @@ class MainWindow(QMainWindow):
         self.gantt.sync()
         self.setWindowTitle(f"{self.plan.title}{' *' if self.dirty else ''} — OnePyProject {__version__}")
         overload = f"  •  {len(self.resource_warnings)} overallocated resource(s)" if self.resource_warnings else ""
-        self.statusBar().showMessage(f"{len(self.plan.tasks)} tasks  •  Standard calendar, 8h/day{overload}  •  MPP support is experimental")
+        self.statusBar().showMessage(f"{len(self.plan.tasks)} tasks  •  Standard calendar, 8h/day{overload}")
         self.undo_action.setEnabled(bool(self._undo))
         self.redo_action.setEnabled(bool(self._redo))
 
@@ -1695,6 +1751,7 @@ class MainWindow(QMainWindow):
         previous_preview = self.ai_preview
         self.ai_preview = preview
         self.file_toolbar.setEnabled(False)
+        self.settings_button.setEnabled(False)
         for action in self.task_toolbar.actions():
             action.setEnabled(False)
         self.zoom_out_button.setEnabled(False)
@@ -1754,6 +1811,7 @@ class MainWindow(QMainWindow):
         self.ai_preview = None
         self._preview_state = None
         self.file_toolbar.setEnabled(True)
+        self.settings_button.setEnabled(True)
         for action, enabled in state["actions"].items():
             action.setEnabled(enabled)
         self.tree.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
